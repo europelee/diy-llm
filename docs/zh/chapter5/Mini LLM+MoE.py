@@ -1,5 +1,37 @@
 # 简化版LLM + MoE层示例，支持多批次token输入
 # 依赖：torch >=1.8
+#
+# ============================================================================
+# 前向执行顺序总览（谁调用谁、形状怎么变）
+# ============================================================================
+#
+#   ByteTokenizer.batch_encode(texts)
+#        └─ 文本 -> [B, T] 的整数 id（含 <bos>/<eos>，短样本用 <pad> 补齐）
+#
+#   MiniMoELLModel.forward(idx, mask)
+#        ├─ tok_emb(idx) + pos_emb(pos)          [B,T] -> [B,T,D]
+#        ├─ for layer in self.layers:            【第 241-242 行，逐层串行】
+#        │      │
+#        │      └─ TransformerBlock.forward(x, mask)
+#        │            ① x = x + dropout(attn(ln1(x)))     ← SimpleSelfAttention
+#        │            ② x = x + dropout(ffn/moe(ln2(x)))  ← FFN 或 MoELayer
+#        │            返回 [B,T,D]，成为下一层的输入
+#        │
+#        ├─ ln_f(x)                              [B,T,D]
+#        └─ lm_head(x)                           [B,T,D] -> [B,T,V] 的 logits
+#
+#   SimpleSelfAttention.forward(x, mask)  内部七步（详见该类内注释）
+#       ① Linear 合并投影  [B,T,D] -> [B,T,3D]
+#       ② 切分 QKV 并分头  -> q,k,v: [B,H,T,d_k]
+#       ③ scores = q @ kᵀ / sqrt(d_k)  -> [B,H,T,T]
+#       ④ 加掩码 + softmax（沿最后一维）-> [B,H,T,T]
+#       ⑤ out = attn @ v               -> [B,H,T,d_k]
+#       ⑥ 各头拼接 transpose+view      -> [B,T,D]
+#       ⑦ 输出投影 Linear(D,D)         -> [B,T,D]，返回给 ① 的调用点
+#
+#   关键返回值去向：SimpleSelfAttention 的返回值不是"走进下一层"，
+#   而是回到 TransformerBlock 的 ① 处参与残差相加，再经过 ② 才进入下一层。
+# ============================================================================
 
 import math
 import torch
@@ -49,20 +81,38 @@ class SimpleSelfAttention(nn.Module):
         self.out = nn.Linear(d_model, d_model)
 
     def forward(self, x, mask=None):
+        """调用方：TransformerBlock.forward 的 ① 处；返回值回到那里做残差相加。
+
+        形状流水线（D = nhead * d_k）：
+            x      [B,T,D] -> qkv [B,T,3D] -> q,k,v [B,H,T,d_k]
+            scores [B,H,T,T] -> attn [B,H,T,T] -> out [B,H,T,d_k] -> [B,T,D]
+        """
         B, T, D = x.shape
-        qkv = self.qkv(x)
-        q, k, v = qkv.chunk(3, dim=-1)
-        q = q.view(B, T, self.nhead, self.d_k).transpose(1, 2)
-        k = k.view(B, T, self.nhead, self.d_k).transpose(1, 2)
-        v = v.view(B, T, self.nhead, self.d_k).transpose(1, 2)
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_k)
+
+        # ① 一次线性层同时算出 Q/K/V，比三个独立 Linear 少一次调度
+        qkv = self.qkv(x)                        # [B,T,3D]
+        q, k, v = qkv.chunk(3, dim=-1)           # 各自 [B,T,D]
+
+        # ② 拆成多头：最后一维 D -> [H, d_k]，并把 head 提到序列前面
+        q = q.view(B, T, self.nhead, self.d_k).transpose(1, 2)   # [B,H,T,d_k]
+        k = k.view(B, T, self.nhead, self.d_k).transpose(1, 2)   # [B,H,T,d_k]
+        v = v.view(B, T, self.nhead, self.d_k).transpose(1, 2)   # [B,H,T,d_k]
+
+        # ③ 打分矩阵：每个头内做 (T,d_k) @ (d_k,T) -> T×T
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_k)  # [B,H,T,T]
+
+        # ④ 加性掩码：被屏蔽的位置加 -1e9，softmax 后权重≈0（不是跳过，而是变成加法）
         if mask is not None:
-            attn_mask = (~(mask.bool().unsqueeze(1).unsqueeze(2))) * -1e9
+            attn_mask = (~(mask.bool().unsqueeze(1).unsqueeze(2))) * -1e9    # [B,1,1,T] 广播
             scores = scores + attn_mask
-        attn = F.softmax(scores, dim=-1)
-        out = torch.matmul(attn, v)
-        out = out.transpose(1, 2).contiguous().view(B, T, D)
-        return self.out(out)
+        attn = F.softmax(scores, dim=-1)         # 沿 key 方向归一化，每行和为 1
+
+        # ⑤ 用权重加权 V：T×T 乘 T×d_k，T 维被消掉
+        out = torch.matmul(attn, v)              # [B,H,T,d_k]
+
+        # ⑥ 各头拼接：先换轴让 H 紧挨 d_k，再合并成 D（顺带一次连续化拷贝）
+        out = out.transpose(1, 2).contiguous().view(B, T, D)  # [B,T,D]
+        return self.out(out)                     # ⑦ 输出投影，返回给 TransformerBlock
 
 # MoE层
 class MoELayer(nn.Module):
@@ -106,6 +156,12 @@ class MoELayer(nn.Module):
         return logits
 
     def forward(self, x, mask=None):
+        """调用方：TransformerBlock 的 ② 处（use_moe=True 时替代普通 FFN）。
+
+        五步：门控打分 → softmax → top-k 选择 → 容量截断/按专家分发 → 加权合并
+        返回 [B,T,D]，回到 ② 做残差相加。
+        注意：mask 参数目前没有被使用，padding 位置的 token 也会参与路由并占用容量。
+        """
         B, T, D = x.shape
         N = B * T
         x_flat = x.view(N, D)
@@ -181,11 +237,20 @@ class TransformerBlock(nn.Module):
             )
 
     def forward(self, x, mask=None):
-        x = x + self.dropout(self.attn(self.ln1(x), mask=mask))
+        """执行顺序（每个 Block 内两次子层，pre-LN + 残差）：
+
+            ① 注意力子层：x = x + dropout(attn(ln1(x)))
+               - 先 Normalize 再进注意力（pre-LN）
+               - attn 的返回值（[B,T,D]）在这里被加回 x
+            ② 前馈子层：x = x + dropout(ffn|moe(ln2(x)))
+               - 用 MoE 还是普通 FFN 由 use_moe 决定，二者接口相同
+            返回 [B,T,D]，交给 MiniMoELLModel 的下一层循环
+        """
+        x = x + self.dropout(self.attn(self.ln1(x), mask=mask))   # ① 注意力 + 残差
         if self.use_moe:
-            x = x + self.dropout(self.moe(self.ln2(x), mask=mask))
+            x = x + self.dropout(self.moe(self.ln2(x), mask=mask))  # ② MoE + 残差
         else:
-            x = x + self.dropout(self.ffn(self.ln2(x)))
+            x = x + self.dropout(self.ffn(self.ln2(x)))             # ② 普通 FFN + 残差
         return x
 
 
@@ -235,13 +300,25 @@ class MiniMoELLModel(nn.Module):
         self.lm_head.weight = self.tok_emb.weight
 
     def forward(self, idx, mask=None):
+        """整模型前向：id -> 词向量 -> N 层 Block -> 归一化 -> 词表 logits。
+
+            idx    [B,T] 整数 id
+            x      [B,T,D]
+            logits [B,T,V]：每个位置对词表 V 个 token 的打分（未 softmax）
+        """
         B, T = idx.shape
-        pos = torch.arange(T, device=idx.device).unsqueeze(0)
-        x = self.tok_emb(idx) + self.pos_emb(pos)
+
+        # ① 词嵌入 + 可学习位置嵌入（位置编号 0..T-1）
+        pos = torch.arange(T, device=idx.device).unsqueeze(0)     # [1,T]
+        x = self.tok_emb(idx) + self.pos_emb(pos)                 # [B,T,D]
+
+        # ② 逐层串行：每层的输出直接作为下一层的输入（层间无分支、无跳连）
         for blk in self.layers:
             x = blk(x, mask=mask)
+
+        # ③ 末端归一化 + 输出投影（lm_head 与 tok_emb 共享权重）
         x = self.ln_f(x)
-        logits = self.lm_head(x)
+        logits = self.lm_head(x)                                  # [B,T,V]
         return logits
 
 # 测试示例 + LLM批量性能评估
